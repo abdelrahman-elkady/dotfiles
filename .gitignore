@@ -12,3 +12,7 @@
 
 # cmux extension runtime lock
 pi/agent/extensions/.cmux-session.lock
+
+# Claude Code mods: types + tsconfig the engine regenerates on load
+claude/mods/*/.claude-plugin/types/
+claude/mods/*/tsconfig.json

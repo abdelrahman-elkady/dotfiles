@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Claude Code status line — two-line, Starship-flavoured.
 #
-#   line 1:  MODEL effort │ Context: [████▒▒▒▒▒▒] 250k/1M (25%)    Limit: [█████▒▒▒▒▒] N% · Xh Ym left
+#   line 1:  MODEL effort │ Context: [████▒▒▒▒▒▒] 250k/1M (25%) │ Compact: … │ Cache: 5:36 PM    Limit: [█████▒▒▒▒▒] N% · Xh Ym left
 #   line 2:  repo-anchored cwd  │  branch ⑂ worktree   (cwd is full path with ~ when outside a git repo)
 #
 # Both gauges share one render_bar widget. The context bar's fill tracks the % of
@@ -32,6 +32,7 @@ C_CWD='\033[01;34m'          # blue bold
 C_GREY='\033[38;5;245m'      # separators / labels
 C_DIM='\033[02;37m'          # dim grey numerals
 C_EMPTY='\033[38;5;240m'     # unfilled bar cells
+C_COLD='\033[01;36m'         # cyan bold — prompt cache gone cold
 GRADE_GREEN='\033[01;32m'
 GRADE_YELLOW='\033[01;33m'
 GRADE_ORANGE='\033[1;38;5;208m'
@@ -123,7 +124,7 @@ vlen() {
 # used_tokens prefers context_window.total_input_tokens (current context, input
 # + cache, matches used_percentage); falls back to summing current_usage for
 # older payloads. context_window_size is 1000000 on extended-context models.
-IFS=$'\t' read -r model effort worktree cwd window used_tokens five_pct five_resets week_pct week_resets < <(
+IFS=$'\t' read -r model effort worktree cwd window used_tokens five_pct five_resets week_pct week_resets cache cache_ttl < <(
     echo "$input" | jq -r '
         [ (.model.display_name // ""),
           (.effort.level // "none"),
@@ -137,7 +138,10 @@ IFS=$'\t' read -r model effort worktree cwd window used_tokens five_pct five_res
           (.rate_limits.five_hour.used_percentage // "none"),
           (.rate_limits.five_hour.resets_at // "none"),
           (.rate_limits.seven_day.used_percentage // "none"),
-          (.rate_limits.seven_day.resets_at // "none")
+          (.rate_limits.seven_day.resets_at // "none"),
+          (.prompt_cache | if . == null then "none" elif .warm | not then "cold"
+                           else (.expires_at // "warm") end),
+          (.prompt_cache.ttl // "none")
         ] | @tsv')
 
 # Sanitise integers used in arithmetic.
@@ -157,6 +161,8 @@ case "$used_tokens" in ''|*[!0-9]*) used_tokens=0 ;; esac
 [ "$five_resets" = none ] && five_resets=""
 [ "$week_pct"    = none ] && week_pct=""
 [ "$week_resets" = none ] && week_resets=""
+
+printf -v now '%(%s)T' -1   # current epoch, fork-free
 
 # ── Git context ──────────────────────────────────────────────────────────────
 # One rev-parse yields the current toplevel (for the relative subpath below) plus
@@ -236,6 +242,22 @@ if [ -n "$autocompact" ] && [ "$autocompact" -gt 0 ] 2>/dev/null; then
     compact_segment="${C_GREY}Compact: ${C_RESET}${C_DIM}${ac_fmt} ${C_RESET}${ac_color}(${remain_fmt} left)${C_RESET}"
 fi
 
+# ── Prompt-cache segment ─────────────────────────────────────────────────────
+# "Cache: 5:36 PM" (eviction time, graded by TTL elapsed) or "Cache: cold"; jq
+# folds prompt_cache into none | cold | warm | <expires_at epoch>. A clock, not a
+# countdown: we only re-run on events, but Claude Code re-runs us at expiry.
+cache_segment=""
+case "$cache" in
+    none) ;;
+    cold) cache_segment="${C_GREY}Cache: ${C_RESET}${C_COLD}cold${C_RESET}" ;;
+    *[!0-9]*) cache_segment="${C_GREY}Cache: ${C_RESET}${GRADE_GREEN}warm${C_RESET}" ;;
+    *)
+        [ "$cache_ttl" = 1h ] && ttl_s=3600 || ttl_s=300
+        grade_color "$(( (ttl_s - cache + now) * 100 / ttl_s ))" 50 75 90
+        printf -v cache_clock '%(%-I:%M %p)T' "$cache"
+        cache_segment="${C_GREY}Cache: ${C_RESET}${REPLY}${cache_clock}${C_RESET}" ;;
+esac
+
 # ── Rate-limit segment (right-aligned on line 1) ─────────────────────────────
 # Shows the 5-hour window ("Limit:"). When the payload has no 5-hour window but
 # does have the weekly one — a plan with the 5-hour limit waived — it shows the
@@ -255,7 +277,7 @@ fi
 
 limit_remaining=""
 if [ -n "$limit_resets" ]; then
-    rem=$(( limit_resets - $(date +%s) ))
+    rem=$(( limit_resets - now ))
     [ "$rem" -gt 0 ] 2>/dev/null && { fmt_remaining "$rem"; limit_remaining=$REPLY; }
 fi
 
@@ -279,6 +301,7 @@ if [ -n "$effort" ]; then
 fi
 left1="${left1}${sep}${bar_segment}"
 [ -n "$compact_segment" ] && left1="${left1}${sep}${compact_segment}"
+[ -n "$cache_segment" ]   && left1="${left1}${sep}${cache_segment}"
 
 right1="$limit_rendered"
 
